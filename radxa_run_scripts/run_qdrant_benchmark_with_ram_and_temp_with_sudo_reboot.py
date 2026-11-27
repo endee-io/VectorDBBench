@@ -68,7 +68,7 @@ DEFAULT_K = 30
 DEFAULT_DATATYPE = "turbo16"
 DEFAULT_QUANTIZATION = "none"
 # name -> bytes per value (disk estimate) ; add new datatypes here. Unknown ones still work (4 bytes assumed).
-KNOWN_DATATYPES = {"float32": 4, "float16": 2, "uint8": 1, "turbo16": 2}
+KNOWN_DATATYPES = {"float32": 4, "float16": 2, "uint8": 1, "turbo4": 0.5, "turbo8": 1, "turbo16": 2}
 KNOWN_QUANTIZATIONS = ("none", "scalar", "binary", "product")
 HNSW_EF = 128                                 # --hnsw-ef (search ef)
 SEARCHES_PER_ROUND = 5
