@@ -1,6 +1,7 @@
 """Wrapper around the Milvus vector database over VectorDB"""
 
 import logging
+import os
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -18,7 +19,9 @@ from .config import MilvusIndexConfig
 log = logging.getLogger(__name__)
 
 MILVUS_LOAD_REQS_SIZE = 1.5 * 1024 * 1024
-MILVUS_FORCE_MERGE_TARGET_SIZE_MB = ((1 << 63) - 1) // (1024**2)
+# Upstream merges everything into as few segments as possible (unlimited target). MILVUS_FORCE_MERGE_TARGET_MB (e.g. 1024 =
+# Milvus' default segment maxSize) caps the merged segment size instead; at 10M an unlimited merge left 2 x 5M segments.
+MILVUS_FORCE_MERGE_TARGET_SIZE_MB = int(os.environ.get("MILVUS_FORCE_MERGE_TARGET_MB") or ((1 << 63) - 1) // (1024**2))
 # ported from upstream VectorDBBench #840: force merge is best-effort, retry until every segment is merged
 MILVUS_FORCE_MERGE_MAX_ATTEMPTS = 10
 MILVUS_FORCE_MERGE_RETRY_INTERVAL_SECONDS = 30
@@ -218,6 +221,10 @@ class Milvus(VectorDB):
         self.client = None
 
     def _wait_for_segments_sorted(self):
+        # Milvus started with sort compaction off (dataCoord.sortCompaction.enable=false): segments never become sorted
+        if os.environ.get("MILVUS_SKIP_SORT_WAIT") == "1":
+            log.info(f"{self.name} MILVUS_SKIP_SORT_WAIT=1: not waiting for sorted segments (sort compaction off)")
+            return
         while True:
             segments = self.client.list_persistent_segments(self.collection_name)
             unsorted = [s for s in segments if not s.is_sorted]

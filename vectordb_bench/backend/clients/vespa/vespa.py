@@ -2,6 +2,7 @@ import datetime
 import logging
 import io
 import math
+import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -153,7 +154,17 @@ class Vespa(VectorDB):
             )
         else:
             data = ({"id": str(i), "fields": {"id": i, "embedding": e}} for i, e in zip(metadata, embeddings, strict=True))
-        self.client.feed_iterable(data, self.schema_name)
+        # pyvespa drops rejected documents silently (e.g. 507 when Vespa blocks feeding at its disk/memory limit),
+        # so collect the failures and fail the insert instead of reporting a complete load.
+        failed: list[str] = []
+
+        def _check(response, doc_id):
+            if not response.is_successful():
+                failed.append(f"{doc_id}: {response.status_code} {str(response.get_json())[:200]}")
+
+        self.client.feed_iterable(data, self.schema_name, callback=_check)
+        if failed:
+            return len(embeddings) - len(failed), RuntimeError(f"Vespa rejected {len(failed)} documents, first: {failed[0]}")
         return len(embeddings), None
 
     def search_embedding(
@@ -205,6 +216,9 @@ class Vespa(VectorDB):
                 "input.query(query_embedding)": query_embedding,
                 "ranking": ranking,
                 **self.case_config.query_tuning(),
+                # VESPA_QUERY_TIMEOUT (e.g. "30s"): Vespa per-query timeout (unset = Vespa default); wide range filters at 10M
+                # can need longer. It only stops slow queries from being cut off; it does not change the search itself.
+                **({"timeout": os.environ["VESPA_QUERY_TIMEOUT"]} if os.environ.get("VESPA_QUERY_TIMEOUT") else {}),
             }
         )
         root = result.get_json()["root"]
@@ -378,9 +392,29 @@ class Vespa(VectorDB):
             return {}
         return found
 
+    @staticmethod
+    def _with_resource_limits(package: io.BytesIO) -> io.BytesIO:
+        """VESPA_DISK_LIMIT (e.g. 0.9): disk share at which Vespa blocks feeding (default 0.75-0.8). Only for large
+        loads on a shared disk; it does not change indexing or search."""
+        disk = os.environ.get("VESPA_DISK_LIMIT")
+        if not disk:
+            return package
+        tuning = (f"        <tuning>\n            <resource-limits>\n                <disk>{float(disk)}</disk>\n"
+                  f"            </resource-limits>\n        </tuning>\n    </content>")
+        out = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(package.getvalue())) as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "services.xml":
+                    data = data.decode().replace("    </content>", tuning, 1).encode()
+                zout.writestr(item, data)
+        out.seek(0)
+        log.info(f"Vespa feed block disk limit set to {disk}")
+        return out
+
     def _package_with_existing_schemas(self) -> io.BytesIO:
         """Our application package plus the schemas of other benchmark collections already on the server."""
-        package = self.application_package.to_zip()
+        package = self._with_resource_limits(self.application_package.to_zip())
         others = self._existing_benchmark_schemas()
         if not others:
             return package
@@ -407,6 +441,7 @@ class Vespa(VectorDB):
         would be lost silently. Wait for (1) all services to converge on the new config generation and (2) the
         schema to answer a query.
         """
+        timeout_s = int(os.environ.get("VESPA_DEPLOY_TIMEOUT_S", timeout_s))  # restart with a large collection
         import time
 
         import requests

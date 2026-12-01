@@ -1,3 +1,4 @@
+import os
 from typing import Literal
 
 from pydantic import BaseModel, SecretStr
@@ -23,6 +24,10 @@ class QdrantLocalConfig(DBConfig):
             d["metadata"] = {"Accept-Encoding": "identity"}  # sent as an HTTP header by qdrant-client's REST transport
         if self.prefer_grpc:
             d["prefer_grpc"] = True
+        # optional client request timeout in seconds (qdrant-client default: 5 s). Unset = default, as in all published runs.
+        # Set only for the 8 GB memory-tier rerun (27 Nov), where single searches take longer than 5 s.
+        if os.environ.get("QDRANT_CLIENT_TIMEOUT"):
+            d["timeout"] = int(os.environ["QDRANT_CLIENT_TIMEOUT"])
         return d
 
 
