@@ -18,7 +18,13 @@ Examples (on the client, inside the VectorDBBench venv):
 Performance768D10M = Cohere 10M); other sizes use the custom dataset custom_768d_<n> (PerformanceCustomDataset).
 --datatype: passed to VectorDBBench as is, so any datatype your Qdrant build supports works. KNOWN_DATATYPES
 (below) only drives the default names and the disk estimate; add new ones there (name -> bytes per value).
---quantization: passed as is (default none); KNOWN_QUANTIZATIONS works the same way.
+--quantization: passed as is (default none); KNOWN_QUANTIZATIONS works the same way. With a quantization, the
+script also passes the quantized copy's options (VectorDBBench's --quant-always-ram, --quant-rescore,
+--quant-oversampling): --quant-always-ram true keeps the compressed copy in RAM, --quant-rescore true re-ranks the
+best candidates with the full vectors, --quant-oversampling N fetches N x k candidates before rescoring.
+Low-memory mode for big collections (e.g. 10M on the Radxa): --on-disk --quantization binary_2bit (or binary,
+turbo_2bit, ...): the full vectors stay on disk and the graph walk uses the compressed copy in RAM; only the
+final candidates are read from disk for rescoring. The check estimates the compressed copy's RAM.
 --on-disk: store the vectors and the HNSW index on disk (memory-mapped) instead of in RAM (VectorDBBench's
 --on-disk true). Off by default, as in VectorDBBench. Needed when the vectors do not fit in RAM (e.g. 10M on
 the Radxa). On-disk collections get their own name and labels (...Disk, _ondisk).
@@ -69,7 +75,18 @@ DEFAULT_DATATYPE = "turbo16"
 DEFAULT_QUANTIZATION = "none"
 # name -> bytes per value (disk estimate) ; add new datatypes here. Unknown ones still work (4 bytes assumed).
 KNOWN_DATATYPES = {"float32": 4, "float16": 2, "uint8": 1, "turbo4": 0.5, "turbo8": 1, "turbo16": 2}
-KNOWN_QUANTIZATIONS = ("none", "scalar", "binary", "product")
+# quantization -> bits per value of the compressed copy (RAM estimate); add new ones here
+KNOWN_QUANTIZATIONS = {"none": None, "scalar": 8, "product_x4": 8, "product_x8": 4, "product_x16": 2,
+                       "product_x32": 1, "product_x64": 0.5, "binary": 1, "binary_1_5bit": 1.5,
+                       "binary_2bit": 2, "turbo_1bit": 1, "turbo_1_5bit": 1.5, "turbo_2bit": 2,
+                       "turbo_4bit": 4, "turbo_8bit": 8}
+DEFAULT_QUANT_ALWAYS_RAM = "true"             # --quant-always-ram: keep the compressed copy in RAM
+DEFAULT_QUANT_RESCORE = "true"                # --quant-rescore: re-rank candidates with the full vectors
+DEFAULT_QUANT_OVERSAMPLING = 2.0              # --quant-oversampling: candidates fetched = oversampling x k
+# set by apply_settings()
+QUANT_ALWAYS_RAM = DEFAULT_QUANT_ALWAYS_RAM
+QUANT_RESCORE = DEFAULT_QUANT_RESCORE
+QUANT_OVERSAMPLING = DEFAULT_QUANT_OVERSAMPLING
 HNSW_EF = 128                                 # --hnsw-ef (search ef)
 SEARCHES_PER_ROUND = 5
 NUM_PER_BATCH = 1000
@@ -574,6 +591,27 @@ def check_other_collections():
             "For per-collection RAM, delete or move the others first (back them up with Qdrant snapshots if needed)")
 
 
+def check_quantized_ram():
+    """Estimated RAM of the compressed copy (quantization with always_ram) against the board's available RAM."""
+    if QUANTIZATION == "none":
+        return
+    bits = KNOWN_QUANTIZATIONS.get(QUANTIZATION)
+    if bits is None:
+        log(f"   [NOTE] no RAM estimate for quantization '{QUANTIZATION}' (add its bits per value to "
+            "KNOWN_QUANTIZATIONS)")
+        return
+    need = DATASET_SIZE * DATASET_DIM * bits / 8 / GIB
+    graph = DATASET_SIZE * M * 2 * 4 * 1.25 / GIB        # level-0 links (2 x M x 4 bytes) + upper levels, rough
+    r = try_measure(measure_ram, "board RAM")
+    avail = ram_value(r, None, "sys_available") if r else None
+    where = "in RAM" if QUANT_ALWAYS_RAM == "true" else "memory-mapped (always_ram false)"
+    log(f"   compressed copy ({QUANTIZATION}, {bits} bits per value, {where}): about {need:.2f} GiB; HNSW graph about "
+        f"{graph:.2f} GiB; board available {avail} GiB")
+    if avail is not None and QUANT_ALWAYS_RAM == "true" and need + graph > avail * 0.85:
+        log("   [WARN] compressed copy + graph are close to or above the available RAM: pick a smaller "
+            "quantization (e.g. binary_2bit, binary)")
+
+
 def check_disk_space():
     bytes_per_value = KNOWN_DATATYPES.get(DATATYPE, 4)
     need = DATASET_SIZE * DATASET_DIM * bytes_per_value / GIB * DISK_FACTOR
@@ -700,7 +738,8 @@ def summary_header_rows(s):
         ("Load Duration:", s["load_duration"], "s" if s["load_duration"] is not None else
          "not loaded in this run (--search-only)"),
         ("Datatype:", DATATYPE, None),
-        ("Quantization:", QUANTIZATION, None),
+        ("Quantization:", QUANTIZATION, None if QUANTIZATION == "none" else
+         f"always_ram {QUANT_ALWAYS_RAM}, rescore {QUANT_RESCORE}, oversampling {QUANT_OVERSAMPLING}"),
         ("On disk:", "yes" if ON_DISK else "no", "vectors + HNSW index memory-mapped" if ON_DISK else "vectors in RAM"),
         ("Data Dir Size:", s["dir_h"], f"{s['dir_gib']} GiB, du -sh {s['dir_path']}" if s["dir_h"] else None),
         ("Collection RAM (GiB):", None, "n/a: Qdrant has no per-collection memory API"),
@@ -824,6 +863,9 @@ def build_command(load, label):
     ]
     if ON_DISK:
         cmd += ["--on-disk", "true"]
+    if QUANTIZATION != "none":
+        cmd += ["--quant-always-ram", QUANT_ALWAYS_RAM, "--quant-rescore", QUANT_RESCORE,
+                "--quant-oversampling", str(QUANT_OVERSAMPLING)]
     if CASE_TYPE:
         cmd += ["--case-type", CASE_TYPE]
     else:
@@ -948,6 +990,12 @@ def parse_args(argv):
                         "(default %(default)s; others are passed as is)")
     p.add_argument("--quantization", default=DEFAULT_QUANTIZATION,
                    help=f"e.g. {', '.join(KNOWN_QUANTIZATIONS)} (default %(default)s; passed as is)")
+    p.add_argument("--quant-always-ram", choices=("true", "false"), default=DEFAULT_QUANT_ALWAYS_RAM,
+                   help="with a quantization: keep the compressed copy in RAM (default %(default)s)")
+    p.add_argument("--quant-rescore", choices=("true", "false"), default=DEFAULT_QUANT_RESCORE,
+                   help="with a quantization: re-rank candidates with the full vectors (default %(default)s)")
+    p.add_argument("--quant-oversampling", type=float, default=DEFAULT_QUANT_OVERSAMPLING,
+                   help="with a quantization: fetch oversampling x k candidates before rescoring (default %(default)s)")
     p.add_argument("--no-grpc", action="store_true", help="use REST instead of gRPC (--prefer-grpc false)")
     p.add_argument("--on-disk", action="store_true",
                    help="store vectors and the HNSW index on disk instead of RAM (VectorDBBench --on-disk true)")
@@ -973,6 +1021,7 @@ def parse_args(argv):
 def apply_settings(args):
     global CASE_TYPE, DATASET_DIM, DATASET_DIR, DATASET_NAME, DATASET_SIZE, CUSTOM_CASE_NAME
     global COLLECTION_NAME, DATATYPE, QUANTIZATION, K, EF_SEARCH, TASK_LABEL, PREFER_GRPC, DB_LABEL, ON_DISK
+    global QUANT_ALWAYS_RAM, QUANT_RESCORE, QUANT_OVERSAMPLING
     m = re.fullmatch(r"(\d+)\s*([KkMm])", args.size.strip())
     if not m:
         sys.exit(f"--size must look like 500K, 1M or 4M (got {args.size!r})")
@@ -988,6 +1037,10 @@ def apply_settings(args):
     PREFER_GRPC = "false" if args.no_grpc else "true"
     DB_LABEL = args.db_label
     ON_DISK = args.on_disk
+    QUANT_ALWAYS_RAM, QUANT_RESCORE, QUANT_OVERSAMPLING = (args.quant_always_ram, args.quant_rescore,
+                                                           args.quant_oversampling)
+    if QUANT_OVERSAMPLING < 1:
+        sys.exit("--quant-oversampling must be at least 1")
     builtin = BUILTIN_CASES.get(tag) if not args.dataset else None
     if builtin:
         CASE_TYPE, DATASET_DIM, DATASET_DIR = builtin["case_type"], builtin["dim"], builtin["dataset_dir"]
@@ -996,7 +1049,9 @@ def apply_settings(args):
         CASE_TYPE, DATASET_DIM, DATASET_DIR = None, CUSTOM_DIM, None
         DATASET_NAME = args.dataset or f"custom_768d_{tag.lower()}"
     CUSTOM_CASE_NAME = f"Custom {DATASET_DIM}D {tag}"
-    quant_part = "" if QUANTIZATION == "none" else title_case(QUANTIZATION)
+    quant_part = "" if QUANTIZATION == "none" else "".join(title_case(w) for w in QUANTIZATION.split("_"))
+    if QUANTIZATION != "none" and QUANT_ALWAYS_RAM == "false":
+        quant_part += "Mmap"
     disk_part = "Disk" if ON_DISK else ""
     COLLECTION_NAME = (args.collection or
                        f"VectorDBBench{DATASET_DIM}D{tag}{title_case(DATATYPE)}{quant_part}{disk_part}")
@@ -1004,6 +1059,13 @@ def apply_settings(args):
         TASK_LABEL = args.label
     else:
         quant_label = "" if QUANTIZATION == "none" else f"_{QUANTIZATION}"
+        if QUANTIZATION != "none":
+            if QUANT_OVERSAMPLING != DEFAULT_QUANT_OVERSAMPLING:
+                quant_label += f"_os{QUANT_OVERSAMPLING:g}"
+            if QUANT_ALWAYS_RAM == "false":
+                quant_label += "_quantmmap"
+            if QUANT_RESCORE == "false":
+                quant_label += "_norescore"
         prefix = (f"qdrant_{tag}_{DATATYPE}{quant_label}" + ("_ondisk" if ON_DISK else "") + f"_k{K}"
                   + ("_rest" if args.no_grpc else "")
                   + ("_search-only" if args.search_only else ""))
@@ -1016,12 +1078,17 @@ def warn_unknown_types():
             "(add it to KNOWN_DATATYPES with its bytes per value for a better disk estimate)")
     if QUANTIZATION not in KNOWN_QUANTIZATIONS:
         log(f"   [NOTE] quantization '{QUANTIZATION}' is not in KNOWN_QUANTIZATIONS; passed as is")
+    if QUANTIZATION != "none" and not ON_DISK:
+        log("   [NOTE] quantization without --on-disk: the full vectors are still treated as in-memory data. For "
+            "the low-memory mode (full vectors on disk, compressed copy in RAM) add --on-disk")
 
 
 def run_checks(args):
     log(f"Checking Qdrant setup for {COLLECTION_NAME} (dataset {DATASET_NAME}, {DATASET_SIZE:,} x {DATASET_DIM}D, "
-        f"datatype {DATATYPE}, quantization {QUANTIZATION}, on disk {ON_DISK}, gRPC {PREFER_GRPC}, k={K}, "
-        f"hnsw_ef={EF_SEARCH})")
+        f"datatype {DATATYPE}, quantization {QUANTIZATION}"
+        + ("" if QUANTIZATION == "none" else f" (always_ram {QUANT_ALWAYS_RAM}, rescore {QUANT_RESCORE}, "
+           f"oversampling {QUANT_OVERSAMPLING})")
+        + f", on disk {ON_DISK}, gRPC {PREFER_GRPC}, k={K}, hnsw_ef={EF_SEARCH})")
     log("VectorDBBench search command: " + " ".join(build_command(load=False, label=TASK_LABEL)))
     warn_unknown_types()
     log("Containers:")
@@ -1049,6 +1116,9 @@ def run_checks(args):
     log(f"   {path}: {h} ({g} GiB)")
     log("Server disk:")
     check_disk_space()
+    if QUANTIZATION != "none":
+        log("Compressed copy (quantization):")
+        check_quantized_ram()
     log("Restart setup (needed for --reboots):")
     check_restart_setup(fail=False)
     if EF_SEARCH < K:
@@ -1083,7 +1153,9 @@ def main():
     log("=" * 70)
     log(f"Run {TASK_LABEL}: Qdrant {mode} | {COLLECTION_NAME} ({DATASET_SIZE:,} x {DATASET_DIM}D, dataset "
         f"{DATASET_NAME}, case {CASE_TYPE or 'PerformanceCustomDataset'}) | datatype {DATATYPE}, quantization "
-        f"{QUANTIZATION}, on disk {'yes' if ON_DISK else 'no'}, gRPC {PREFER_GRPC} | k={K} hnsw_ef={EF_SEARCH} | "
+        f"{QUANTIZATION}" + ("" if QUANTIZATION == "none" else f" (always_ram {QUANT_ALWAYS_RAM}, rescore "
+                             f"{QUANT_RESCORE}, oversampling {QUANT_OVERSAMPLING})")
+        + f", on disk {'yes' if ON_DISK else 'no'}, gRPC {PREFER_GRPC} | k={K} hnsw_ef={EF_SEARCH} | "
         f"{args.searches} searches x {rounds} "
         f"round(s){', server restart between rounds' if args.reboots else ''}")
     log(f"Server {QDRANT_URL} | CSV {OUTPUT_CSV} | log {log_path or '(terminal only)'}")
@@ -1103,6 +1175,7 @@ def main():
     else:
         log(f"   loading drops any existing {COLLECTION_NAME} first (--drop-old)")
         check_disk_space()
+        check_quantized_ram()
 
     log("[0] RAM and temperature at start")
     ram_start = measure_ram()
@@ -1113,7 +1186,10 @@ def main():
     base = {
         "started": started, "task_label": TASK_LABEL, "db": "qdrant", "mode": mode, "collection": COLLECTION_NAME,
         "dataset": DATASET_NAME, "case_type": CASE_TYPE or "PerformanceCustomDataset", "size": DATASET_SIZE,
-        "dim": DATASET_DIM, "datatype": DATATYPE, "quantization": QUANTIZATION, "on_disk": ON_DISK, "grpc": PREFER_GRPC, "m": M,
+        "dim": DATASET_DIM, "datatype": DATATYPE, "quantization": QUANTIZATION,
+        "quant_always_ram": QUANT_ALWAYS_RAM if QUANTIZATION != "none" else None,
+        "quant_rescore": QUANT_RESCORE if QUANTIZATION != "none" else None,
+        "quant_oversampling": QUANT_OVERSAMPLING if QUANTIZATION != "none" else None, "on_disk": ON_DISK, "grpc": PREFER_GRPC, "m": M,
         "ef_construct": EF_CONSTRUCT, "hnsw_ef": EF_SEARCH, "k": K, "concurrency": CONCURRENCY,
         "searches_per_round": args.searches, "reboots": args.reboots,
         **ram_columns("before_load" if not args.search_only else "at_start", ram_start),

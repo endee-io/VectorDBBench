@@ -23,6 +23,7 @@ AGENTS.md
 
 
 *.csv
+*.xlsx
 
 radxa_run_scripts/qdrant_benchmark_summaries/
 radxa_run_scripts/vespa_benchmark_summaries/
@@ -30,3 +31,4 @@ radxa_run_scripts/vespa_benchmark_summaries/
 
 logfile
 vectordataset_label_filter/
+radxa_run_scripts/benchmark_summaries/
