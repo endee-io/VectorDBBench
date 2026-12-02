@@ -19,6 +19,11 @@ Examples (on the client, inside the VectorDBBench venv, with pyvespa installed: 
 Performance768D10M = Cohere 10M); other sizes use the custom dataset custom_768d_<n> (PerformanceCustomDataset).
 --quantization: none (= float32), bfloat16 or int8 (default bfloat16). It takes effect when the data is
 loaded. int8 may need extra VectorDBBench options: put them in INT8_EXTRA_ARGS below.
+--paged: Vespa's low-memory mode (VectorDBBench's --paged): the vector attribute is "paged", i.e. kept in a
+memory-mapped file that the OS pages in and out, instead of in the content node's own memory. The HNSW graph
+stays in memory. Searches and loads then read vectors from disk, so they are slower. Paged runs get their own
+collection name and labels (...Paged, _paged), so they never mix with in-memory runs. Disk use is higher: the
+vectors are on disk in the attribute file as well as in the document store and transaction log.
 
 Before running: Vespa and Endee both use port 8080 on the Radxa, so only one can run at a time. Stop
 Endee first (cd ~/endee && docker compose down), start Vespa, and do the reverse afterwards.
@@ -85,6 +90,7 @@ DEFAULT_QUANTIZATION = "bfloat16"        # --quantization
 QUANTIZATIONS = ("none", "bfloat16", "int8")
 QUANT_NAME = {"none": "Float32", "bfloat16": "Bf16", "int8": "Int8"}       # used in default collection names
 BYTES_PER_VALUE = {"none": 4, "bfloat16": 2, "int8": 1}
+PAGED = False                            # --paged: Vespa paged attributes (vectors memory-mapped from disk)
 INT8_EXTRA_ARGS = []                     # extra vectordbbench arguments needed for int8 (to be filled in)
 EF_SEARCH = 128                          # --ef-search
 SEARCHES_PER_ROUND = 5                   # --searches
@@ -128,6 +134,9 @@ VESPA_COLLECTION_RAM_METRICS = ["content.proton.documentdb.memory_usage.allocate
 VESPA_SCHEMAS_PATH = ("/application/v2/tenant/default/application/default/environment/prod/region/default/"
                       "instance/default/content/schemas/")   # config server: files of the deployed schemas
 DISK_FACTOR = 2.5                                    # rough disk estimate = raw vector bytes x this
+DISK_FACTOR_PAGED = 3.2                              # paged: + the vector attribute file (measured at 3M:
+                                                     # document store 1.6 + transaction log 1.5 + attribute 1.5
+                                                     # + graph 0.25 KB per 768D bfloat16 vector)
 
 # --- Restart between rounds (--reboots) ---
 REBOOT_TIMEOUT = 900
@@ -641,16 +650,29 @@ def check_collection_for_search(fail, force):
 
 
 def check_disk_space():
-    need = DATASET_SIZE * DATASET_DIM * BYTES_PER_VALUE[QUANTIZATION] / GIB * DISK_FACTOR
+    factor = DISK_FACTOR_PAGED if PAGED else DISK_FACTOR
+    need = DATASET_SIZE * DATASET_DIM * BYTES_PER_VALUE[QUANTIZATION] / GIB * factor
     try:
         avail = int(run_on_server(f"df -B1 --output=avail {VESPA_DATA_DIR} | tail -1\n").split()[-1]) / GIB
     except Exception as e:  # noqa: BLE001
         log(f"   [WARN] could not read free disk space in {VESPA_DATA_DIR}: {e}")
         return
     log(f"   server disk: {avail:.1f} GiB free in {VESPA_DATA_DIR}; rough need {need:.1f} GiB "
-        f"(raw vectors x {DISK_FACTOR}; refine DISK_FACTOR once a load has been measured)")
+        f"(raw vectors x {factor}{', paged' if PAGED else ''}; peak during the load, before Vespa trims its "
+        f"transaction log)")
     if avail < need:
         log("   [WARN] may not fit")
+    try:
+        out = run_on_server(f"df -B1 --output=size,used {VESPA_DATA_DIR} | tail -1\n").split()
+        size, used = int(out[0]), int(out[1])
+        headroom = (0.75 * size - used) / GIB
+        log(f"   Vespa blocks feeding when the disk is about 75% full: about {headroom:.1f} GiB more can be "
+            f"written before that")
+        if headroom < need:
+            log("   [WARN] the load will probably hit Vespa's disk limit (feed blocked) before it finishes; "
+                "watch for feed-block messages: docker logs vespa 2>&1 | grep -i block")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def check_endee_stopped():
@@ -766,6 +788,8 @@ def summary_header_rows(s):
         ("Load Duration:", s["load_duration"], "s" if s["load_duration"] is not None else
          "not loaded in this run (--search-only)"),
         ("Quantization:", QUANTIZATION, "none = float32"),
+        ("Paged attributes:", "yes" if PAGED else "no",
+         "vectors memory-mapped from disk (low-memory mode)" if PAGED else "vectors in the content node's memory"),
         ("Data Dir Size:", s["dir_h"], f"{s['dir_gib']} GiB, du -sh {s['dir_path']}" if s["dir_h"] else None),
         ("Collection RAM (GiB):", s["collection_ram"], f"Vespa metric {VESPA_COLLECTION_RAM_METRICS[0]}"),
         ("Content node RES (GiB):", ram_value(ram, "node", "res"), "vespa-proton-bin"),
@@ -890,6 +914,8 @@ def build_command(load, label):
     ]
     if QUANTIZATION == "int8":
         cmd += INT8_EXTRA_ARGS
+    if PAGED:
+        cmd += ["--paged"]
     if CASE_TYPE:
         cmd += ["--case-type", CASE_TYPE]
     else:
@@ -992,6 +1018,9 @@ def parse_args(argv):
     p.add_argument("--size", default=DEFAULT_SIZE, help="500K, 1M, 2M ... (default %(default)s)")
     p.add_argument("--quantization", choices=QUANTIZATIONS, default=DEFAULT_QUANTIZATION,
                    help="none (= float32), bfloat16 or int8 (default %(default)s)")
+    p.add_argument("--paged", action="store_true",
+                   help="Vespa paged attributes: vectors memory-mapped from disk instead of in memory "
+                        "(VectorDBBench --paged); own collection name and labels")
     p.add_argument("--k", type=int, default=DEFAULT_K, help="top-k (default %(default)s)")
     p.add_argument("--ef-search", type=int, default=EF_SEARCH, help="ef_search (default %(default)s)")
     p.add_argument("--search-only", action="store_true", help="data already loaded: only search")
@@ -1000,14 +1029,16 @@ def parse_args(argv):
                    help="after each round: docker stop vespa, reboot the server, docker start vespa, then "
                         "another round (default 0)")
     p.add_argument("--collection", help="vectordbbench --collection-name (default "
-                                        "VectorDBBench<dim>D<size><Float32|Bf16|Int8>)")
+                                        "VectorDBBench<dim>D<size><Float32|Bf16|Int8>[Paged])")
     p.add_argument("--doc-type", help="Vespa document type to count and measure (default: the collection name)")
     p.add_argument("--dataset", help="custom dataset name (500K, 1M and 10M use built-in datasets unless given)")
     p.add_argument("--db-label", help="VectorDBBench --db-label (optional)")
-    p.add_argument("--label", help="task label (default vespa_<size>_<quantization>_k<k>[_search-only]_run<N>)")
+    p.add_argument("--label", help="task label (default vespa_<size>_<quantization>[_paged]_k<k>[_search-only]"
+                                   "_run<N>)")
     p.add_argument("--log", help="log file (default ~/benchmark_logs/<label>.log)")
     p.add_argument("--no-log-file", action="store_true")
-    p.add_argument("--force", action="store_true", help="--search-only: search even if the count differs")
+    p.add_argument("--force", action="store_true",
+                   help="search even if Vespa's document count differs from --size (after a load, or --search-only)")
     p.add_argument("--replace", action="store_true",
                    help="load even though a different schema is deployed (it gets replaced)")
     p.add_argument("--check", action="store_true", help="only check that everything this run needs works")
@@ -1031,7 +1062,7 @@ def next_run_number(prefix):
 
 def apply_settings(args):
     global CASE_TYPE, DATASET_DIM, DATASET_DIR, DATASET_NAME, DATASET_SIZE, CUSTOM_CASE_NAME
-    global COLLECTION_NAME, DOC_TYPE, QUANTIZATION, K, EF_SEARCH, TASK_LABEL, DB_LABEL
+    global COLLECTION_NAME, DOC_TYPE, QUANTIZATION, K, EF_SEARCH, TASK_LABEL, DB_LABEL, PAGED
     m = re.fullmatch(r"(\d+)\s*([KkMm])", args.size.strip())
     if not m:
         sys.exit(f"--size must look like 500K, 1M or 4M (got {args.size!r})")
@@ -1041,6 +1072,7 @@ def apply_settings(args):
         sys.exit("--k and --searches must be at least 1, --reboots at least 0")
     DATASET_SIZE = number * (1_000 if unit == "K" else 1_000_000)
     QUANTIZATION = args.quantization
+    PAGED = args.paged
     DB_LABEL = args.db_label
     K, EF_SEARCH = args.k, args.ef_search
     builtin = BUILTIN_CASES.get(tag) if not args.dataset else None
@@ -1051,18 +1083,21 @@ def apply_settings(args):
         CASE_TYPE, DATASET_DIM, DATASET_DIR = None, CUSTOM_DIM, None
         DATASET_NAME = args.dataset or f"custom_768d_{tag.lower()}"
     CUSTOM_CASE_NAME = f"Custom {DATASET_DIM}D {tag}"
-    COLLECTION_NAME = args.collection or f"VectorDBBench{DATASET_DIM}D{tag}{QUANT_NAME[QUANTIZATION]}"
+    COLLECTION_NAME = (args.collection or
+                       f"VectorDBBench{DATASET_DIM}D{tag}{QUANT_NAME[QUANTIZATION]}{'Paged' if PAGED else ''}")
     DOC_TYPE = args.doc_type or COLLECTION_NAME
     if args.label:
         TASK_LABEL = args.label
     else:
-        prefix = f"vespa_{tag}_{QUANTIZATION}_k{K}" + ("_search-only" if args.search_only else "")
+        prefix = (f"vespa_{tag}_{QUANTIZATION}" + ("_paged" if PAGED else "") + f"_k{K}"
+                  + ("_search-only" if args.search_only else ""))
         TASK_LABEL = f"{prefix}_run{next_run_number(prefix)}"
 
 
 def run_checks(args):
     log(f"Checking Vespa setup for {COLLECTION_NAME} (document type {DOC_TYPE}, dataset {DATASET_NAME}, "
-        f"{DATASET_SIZE:,} x {DATASET_DIM}D, quantization {QUANTIZATION}, k={K}, ef_search={EF_SEARCH})")
+        f"{DATASET_SIZE:,} x {DATASET_DIM}D, quantization {QUANTIZATION}, paged {'yes' if PAGED else 'no'}, "
+        f"k={K}, ef_search={EF_SEARCH})")
     log("VectorDBBench search command: " + " ".join(build_command(load=False, label=TASK_LABEL)))
     if QUANTIZATION == "int8" and not INT8_EXTRA_ARGS:
         log("   [NOTE] int8 selected and INT8_EXTRA_ARGS is empty; add the extra int8 options if they are needed")
@@ -1142,8 +1177,9 @@ def main():
     started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     log("=" * 70)
     log(f"Run {TASK_LABEL}: Vespa {mode} | {COLLECTION_NAME} ({DATASET_SIZE:,} x {DATASET_DIM}D, dataset "
-        f"{DATASET_NAME}, case {CASE_TYPE or 'PerformanceCustomDataset'}) | quantization {QUANTIZATION} | "
-        f"k={K} ef_search={EF_SEARCH} | {args.searches} searches x {rounds} round(s)"
+        f"{DATASET_NAME}, case {CASE_TYPE or 'PerformanceCustomDataset'}) | quantization {QUANTIZATION}, "
+        f"paged {'yes' if PAGED else 'no'} | k={K} ef_search={EF_SEARCH} | {args.searches} searches x {rounds} "
+        f"round(s)"
         f"{', server restart between rounds' if args.reboots else ''}")
     log(f"Server {VESPA_URI}:{VESPA_PORT} | CSV {OUTPUT_CSV} | log {log_path or '(terminal only)'}")
     if QUANTIZATION == "int8" and not INT8_EXTRA_ARGS:
@@ -1176,7 +1212,7 @@ def main():
         "started": started, "task_label": TASK_LABEL, "db": "vespa", "mode": mode,
         "collection": COLLECTION_NAME, "doc_type": DOC_TYPE, "dataset": DATASET_NAME,
         "case_type": CASE_TYPE or "PerformanceCustomDataset", "size": DATASET_SIZE, "dim": DATASET_DIM,
-        "quantization": QUANTIZATION, "m": M, "ef_construction": EF_CONSTRUCTION, "ef_search": EF_SEARCH,
+        "quantization": QUANTIZATION, "paged": PAGED, "m": M, "ef_construction": EF_CONSTRUCTION, "ef_search": EF_SEARCH,
         "k": K, "concurrency": CONCURRENCY, "searches_per_round": args.searches, "reboots": args.reboots,
         **ram_columns("before_load" if not args.search_only else "at_start", ram_start),
         "temp_at_start_c": temp_value(temp_start), "governor_at_start": temp_start["governor"],
@@ -1189,7 +1225,8 @@ def main():
     results = []
 
     def save_summary():
-        title = (f"Vespa {COLLECTION_NAME} ({DATASET_SIZE:,} x {DATASET_DIM}D, {QUANTIZATION}) | k={K}, "
+        title = (f"Vespa {COLLECTION_NAME} ({DATASET_SIZE:,} x {DATASET_DIM}D, {QUANTIZATION}"
+                 f"{', paged' if PAGED else ''}) | k={K}, "
                  f"ef_search={EF_SEARCH}, M={M}, ef_construction={EF_CONSTRUCTION}, concurrency={CONCURRENCY} | "
                  f"{mode} | {TASK_LABEL} | {started}")
         try:
@@ -1212,6 +1249,16 @@ def main():
         log("   temperature at end of load: " + describe_temp(temp_load_end))
         count, note = vespa_document_count()
         log(f"   {DOC_TYPE} after load: " + (f"{count:,} documents" if count is not None else note))
+        # VectorDBBench's Vespa client feeds without a callback, so documents Vespa rejects (e.g. feed blocked at
+        # its disk or memory limit) are not reported and the load still "succeeds". Vespa's own count is the check.
+        if count is not None and count != DATASET_SIZE:
+            msg = (f"{DOC_TYPE} holds {count:,} documents after the load, but {DATASET_SIZE:,} were sent: Vespa "
+                   f"rejected {DATASET_SIZE - count:,} of them (look for feed-block messages: docker logs "
+                   f"{VESPA_CONTAINER} 2>&1 | grep -i -E 'block|resource')")
+            if args.force:
+                log(f"   [WARN] {msg}; continuing because of --force")
+            else:
+                fatal(msg + ". Not searching a partial index; use --force to search it anyway")
         log("[2] Waiting for Vespa's RAM to settle after load")
         ram_after_load, settle_seconds, settled = wait_for_ram_to_settle()
         log("   " + describe_ram(ram_after_load))

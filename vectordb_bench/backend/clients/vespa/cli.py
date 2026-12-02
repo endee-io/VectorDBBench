@@ -55,6 +55,18 @@ class VespaTypedDict(CommonTypedDict, HNSWFlavor1):
             ),
         ),
     ]
+    paged: Annotated[
+        bool,
+        click.option(
+            "--paged/--no-paged",
+            default=False,
+            show_default=True,
+            help="Store the vectors in a memory-mapped file (Vespa's `attribute: paged`) instead of memory, so "
+            "resident size stops scaling with the corpus. The HNSW graph is never paged and its walk reads vectors "
+            "at random, so queries become disk-bound: use it to fit a corpus that would otherwise OOM, and report "
+            "the run as its own configuration rather than alongside the in-memory ones.",
+        ),
+    ]
     label_field: Annotated[
         bool,
         click.option(
@@ -98,6 +110,7 @@ def Vespa(**params: Unpack[VespaTypedDict]):
         if params[key] is not None:  # 0 is a valid threshold, so not filtered by truthiness below
             case_params[key] = params[key]
     case_params["label_field"] = params["label_field"]
+    case_params["paged"] = params["paged"]
 
     run(
         db=DB.Vespa,

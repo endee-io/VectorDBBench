@@ -1,6 +1,7 @@
 """Wrapper around the Milvus vector database over VectorDB"""
 
 import logging
+import os
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -18,9 +19,24 @@ from .config import MilvusIndexConfig
 log = logging.getLogger(__name__)
 
 MILVUS_LOAD_REQS_SIZE = 1.5 * 1024 * 1024
-MILVUS_FORCE_MERGE_TARGET_SIZE_MB = ((1 << 63) - 1) // (1024**2)
+# Upstream merges everything into as few segments as possible (unlimited target). MILVUS_FORCE_MERGE_TARGET_MB (e.g. 1024 =
+# Milvus' default segment maxSize) caps the merged segment size instead; at 10M an unlimited merge left 2 x 5M segments.
+MILVUS_FORCE_MERGE_TARGET_SIZE_MB = int(os.environ.get("MILVUS_FORCE_MERGE_TARGET_MB") or ((1 << 63) - 1) // (1024**2))
 # ported from upstream VectorDBBench #840: force merge is best-effort, retry until every segment is merged
 MILVUS_FORCE_MERGE_MAX_ATTEMPTS = 10
+# BFLOAT16 vectors are converted on the client with round-to-nearest-even, as in upstream VectorDBBench #883. Without it pymilvus sends float32
+# and the Milvus server converts by truncation. MILVUS_BF16_SERVER_CONVERT=1 restores that server-side conversion.
+MILVUS_BF16_SERVER_CONVERT = os.environ.get("MILVUS_BF16_SERVER_CONVERT") == "1"
+
+
+def _float32_to_bf16_bytes(vector) -> bytes:
+    """One float32 vector -> round-to-nearest-even BF16 bytes (same bit method as upstream #883; NaNs kept as NaN)."""
+    bits = np.asarray(vector, dtype="<f4").view("<u4")
+    bias = np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))
+    bf16 = ((bits + bias) >> np.uint32(16)).astype("<u2")
+    nan = (bits & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    bf16[nan] = ((bits[nan] >> np.uint32(16)) | np.uint32(0x40)).astype("<u2")
+    return bf16.tobytes()
 MILVUS_FORCE_MERGE_RETRY_INTERVAL_SECONDS = 30
 
 
@@ -218,6 +234,10 @@ class Milvus(VectorDB):
         self.client = None
 
     def _wait_for_segments_sorted(self):
+        # Milvus started with sort compaction off (dataCoord.sortCompaction.enable=false): segments never become sorted
+        if os.environ.get("MILVUS_SKIP_SORT_WAIT") == "1":
+            log.info(f"{self.name} MILVUS_SKIP_SORT_WAIT=1: not waiting for sorted segments (sort compaction off)")
+            return
         while True:
             segments = self.client.list_persistent_segments(self.collection_name)
             unsorted = [s for s in segments if not s.is_sorted]
@@ -328,8 +348,11 @@ class Milvus(VectorDB):
         return False
 
     def _to_field_vector(self, v):
-        """INT8_VECTOR fields need int8 numpy arrays; every other field type takes the float list unchanged."""
-        if getattr(self.case_config, "vector_dtype", "FLOAT32") != "INT8":
+        """INT8_VECTOR fields need int8 numpy arrays, BFLOAT16 fields round-to-nearest-even bytes; every other field type takes the float list unchanged."""
+        dtype = getattr(self.case_config, "vector_dtype", "FLOAT32")
+        if dtype == "BFLOAT16" and not MILVUS_BF16_SERVER_CONVERT:
+            return _float32_to_bf16_bytes(v)
+        if dtype != "INT8":
             return v
         max_abs = getattr(self.case_config, "int8_max_abs", None)
         if not max_abs:

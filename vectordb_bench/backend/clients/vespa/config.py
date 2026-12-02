@@ -34,6 +34,12 @@ class VespaHNSWConfig(BaseModel, DBCaseConfig):
     # Must be measured per dataset (`python -m vectordb_bench.tools.int8_scale <parquet>`):
     # the benchmark vectors are not unit-normalized, so there is no safe default.
     int8_max_abs: float | None = None
+    # Vespa's `attribute: paged`: back the vector attribute with a memory-mapped file instead of
+    # anonymous memory, so resident size stops scaling with the corpus. The HNSW graph is never
+    # paged, and the graph walk reads vectors at random, so queries fault pages in from disk.
+    # Off by default -- the in-memory layout is what every other run uses, so a paged run is a
+    # separate configuration rather than a comparable one.
+    paged: bool = False
     # keep the "label" attribute in the schema even when the case itself has no labels: Vespa redeploys the schema on
     # every client start, so a search-only int-filter run on a collection loaded by a label case must not drop the field
     label_field: bool = False

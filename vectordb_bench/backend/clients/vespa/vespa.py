@@ -153,7 +153,27 @@ class Vespa(VectorDB):
             )
         else:
             data = ({"id": str(i), "fields": {"id": i, "embedding": e}} for i, e in zip(metadata, embeddings, strict=True))
-        self.client.feed_iterable(data, self.schema_name)
+        # pyvespa hands every failed document to the callback and drops it when there is none, so a
+        # feed Vespa rejects -- disk limit reached, schema not live, a malformed tensor -- would
+        # otherwise be reported here as a full success. The runner trusts that count, so the load
+        # would run to completion with documents missing and surface only as unexplained low recall.
+        errors: list[tuple[str, int, dict]] = []
+
+        def on_result(response, doc_id: str) -> None:
+            if not response.is_successful():
+                errors.append((doc_id, response.status_code, response.get_json()))
+
+        self.client.feed_iterable(data, self.schema_name, callback=on_result)
+        if errors:
+            doc_id, status, body = errors[0]
+            msg = f"Vespa rejected {len(errors)} of {len(embeddings)} documents; first: id={doc_id} HTTP {status} {body}"
+            log.error(msg)
+            # Report 0, not len(embeddings) - len(errors): the runner retries
+            # embeddings[already_insert_count:], i.e. it assumes the failures are a suffix, but
+            # feed_iterable runs several workers so they are scattered through the batch. A partial
+            # count would resend documents that succeeded and never resend the ones that failed.
+            # Feeding is a put keyed on document id, so resending the whole batch is idempotent.
+            return 0, RuntimeError(msg)
         return len(embeddings), None
 
     def search_embedding(
@@ -266,6 +286,12 @@ class Vespa(VectorDB):
                 "embedding",
                 f"tensor<{tensor_type}>(x[{self.dim}])",
                 indexing=["summary", "attribute", "index"],
+                # --paged: hand the vectors to the OS as a memory-mapped file rather than holding them in
+                # anonymous memory, so resident size stops scaling with the corpus. Vespa never pages the
+                # HNSW graph, and the graph walk touches vectors at random, so each query faults pages in
+                # from disk -- this buys a corpus that would otherwise OOM at a large cost in latency.
+                # Off by default, so the in-memory layout every other run uses is unchanged.
+                **({"attribute": ["paged"]} if self.case_config.paged else {}),
                 ann=HNSW(**self.case_config.index_param()),
             ),
         ]
