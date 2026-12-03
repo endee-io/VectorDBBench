@@ -1,0 +1,7 @@
+results/
+config.local.sh
+__pycache__/
+*.pyc
+engine/ram_1m/.lock
+7_hybrid_quora/runs/
+8_hybrid_msmarco/runs/
