@@ -54,4 +54,7 @@ To test another filter value, change the number in `--label-percentage` or `--fi
 
 - Qdrant files use `--prefer-grpc true` (gRPC). `false` = REST, which is slow at top_k 30 because of the client.
 - Results are written to `vectordb_bench/results/<Database>/` as usual. The `--task-label` decides the file name, so give each run its own label to avoid overwriting.
-- The files contain our server IP, the Endee token and the Redis password. Change them for another setup.
+- The files contain three placeholders that you must replace before running: `__DB_HOST__` (the address of the database server), `__ENDEE_TOKEN__` and `__REDIS_PASSWORD__`. For example, from this folder:
+  ```bash
+  grep -rl '__DB_HOST__' . | xargs sed -i 's/__DB_HOST__/YOUR_SERVER_IP/g; s/__ENDEE_TOKEN__/YOUR_ENDEE_TOKEN/g; s/__REDIS_PASSWORD__/YOUR_REDIS_PASSWORD/g'
+  ```

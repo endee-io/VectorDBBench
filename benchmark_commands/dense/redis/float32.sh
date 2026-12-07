@@ -2,9 +2,9 @@
 
 NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 vectordbbench redis \
-  --host 172.31.14.84 \
+  --host __DB_HOST__ \
   --port 6379 \
-  --password 1234 \
+  --password __REDIS_PASSWORD__ \
   --no-ssl \
   --cmd \
   --collection-name r1m_float32 \
@@ -31,9 +31,9 @@ vectordbbench redis \
 
 # NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 # vectordbbench redis \
-#   --host 172.31.14.84 \
+#   --host __DB_HOST__ \
 #   --port 6379 \
-#   --password 1234 \
+#   --password __REDIS_PASSWORD__ \
 #   --no-ssl \
 #   --cmd \
 #   --collection-name r1m_float32 \

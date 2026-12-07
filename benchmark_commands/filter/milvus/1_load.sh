@@ -3,7 +3,7 @@
 
 NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 vectordbbench milvushnsw \
-  --uri http://172.31.14.84:19530 \
+  --uri http://__DB_HOST__:19530 \
   --collection-name m1m_filter_hnsw_vecfield_bf16 \
   --m 16 \
   --ef-construction 128 \

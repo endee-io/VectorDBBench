@@ -4,9 +4,9 @@
 
 NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 vectordbbench endee \
-  --token root/bench:1234 \
+  --token __ENDEE_TOKEN__ \
   --region location \
-  --base-url http://172.31.14.84:8080/api/v2 \
+  --base-url http://__DB_HOST__:8080/api/v2 \
   --collection-name e1m_int16_labels \
   --m 16 \
   --ef-con 128 \

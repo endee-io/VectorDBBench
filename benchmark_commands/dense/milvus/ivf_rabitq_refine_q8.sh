@@ -2,7 +2,7 @@
 
 NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 vectordbbench milvusivfrabitq \
-  --uri http://172.31.14.84:19530 \
+  --uri http://__DB_HOST__:19530 \
   --collection-name m1m_ivf_rabitq_refine_q8 \
   --lists 1024 \
   --probes 64 \
@@ -29,7 +29,7 @@ vectordbbench milvusivfrabitq \
 
 # NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 # vectordbbench milvusivfrabitq \
-#   --uri http://172.31.14.84:19530 \
+#   --uri http://__DB_HOST__:19530 \
 #   --collection-name m1m_ivf_rabitq_refine_q8 \
 #   --lists 1024 \
 #   --probes 64 \

@@ -3,7 +3,7 @@
 
 NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 vectordbbench vespa \
-  --uri http://172.31.14.84 \
+  --uri http://__DB_HOST__ \
   --port 8080 \
   --config-port 19071 \
   --collection-name v1m_int8 \
@@ -31,7 +31,7 @@ vectordbbench vespa \
 
 # NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 # vectordbbench vespa \
-#   --uri http://172.31.14.84 \
+#   --uri http://__DB_HOST__ \
 #   --port 8080 \
 #   --config-port 19071 \
 #   --collection-name v1m_int8 \

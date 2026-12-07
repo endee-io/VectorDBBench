@@ -3,7 +3,7 @@
 
 NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 vectordbbench qdrantlocal \
-  --url http://172.31.14.84:6333 \
+  --url http://__DB_HOST__:6333 \
   --collection-name q1m_binary_1_5bit \
   --m 16 \
   --ef-construct 128 \
@@ -29,7 +29,7 @@ vectordbbench qdrantlocal \
 
 # NUM_PER_BATCH=1000 DATASET_LOCAL_DIR="/home/admin/vectordataset" \
 # vectordbbench qdrantlocal \
-#   --url http://172.31.14.84:6333 \
+#   --url http://__DB_HOST__:6333 \
 #   --collection-name q1m_binary_1_5bit \
 #   --m 16 \
 #   --ef-construct 128 \
