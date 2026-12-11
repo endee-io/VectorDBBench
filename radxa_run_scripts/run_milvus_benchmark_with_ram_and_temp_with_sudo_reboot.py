@@ -14,6 +14,25 @@ Examples (on the client, inside the VectorDBBench venv):
   python run_milvus_benchmark_with_ram_and_temp_with_sudo_reboot.py --size 10M --check
   python run_milvus_benchmark_with_ram_and_temp_with_sudo_reboot.py --help
 
+--index (default hnsw: HNSW as before; its collection names and labels are unchanged):
+  hnsw_sq     HNSW + scalar quantization       --sq-type SQ8 (SQ4U/SQ6/SQ8/BF16/FP16/FP32), --refine (default none)
+  hnsw_pq     HNSW + product quantization      --pq-m 96 --pq-nbits 8, --refine (default SQ8)
+  hnsw_prq    HNSW + product residual quant.   --pq-nbits 8 --prq-nrq 2, --refine (default SQ8); VectorDBBench
+                                               always uses pq_m 32 for PRQ
+  ivf_flat    IVF, full vectors                --ivf-lists 1024 --ivf-probes 64
+  ivf_sq8     IVF + 8-bit scalar quantization  --ivf-lists 1024 --ivf-probes 64
+  ivf_rabitq  IVF + RaBitQ (1 bit)             --ivf-lists 1024 --ivf-probes 64 --rbq-bits-query 0, --refine (SQ8)
+  diskann     DiskANN (Vamana graph + PQ, on disk)  --search-list 128; needs queryNode.enableDisk (checked)
+--refine none|SQ6|SQ8|BF16|FP16|FP32 keeps refine data in the index and re-ranks --refine-k (default 2) x k
+candidates with it. Every index build gets its own collection name (e.g. VectorDBBench768D1MBf16IvfRabitqL1024RefSq8)
+and label (milvus_1M_bfloat16_ivf_rabitq_l1024_refsq8_k30_run1); search settings that differ from the defaults
+(ef, nprobe, search list, refine-k) are added to the label.
+  python run_milvus_benchmark_with_ram_and_temp_with_sudo_reboot.py --size 1M --index ivf_rabitq
+  python run_milvus_benchmark_with_ram_and_temp_with_sudo_reboot.py --size 1M --index hnsw_sq --sq-type SQ8
+During a load, the disk usage (df) is sampled every DISK_SAMPLE_INTERVAL_LOAD seconds; the peak increase over the
+disk usage before the load is recorded (Milvus rewrites segments while compacting, so the peak is far above the
+settled size).
+
 --size: 500K, 1M and 10M use VectorDBBench's built-in datasets (Performance1536D500K, Performance768D1M,
 Performance768D10M = Cohere 10M); other sizes use the custom dataset custom_768d_<n> (PerformanceCustomDataset).
 --vector-dtype: float32 (default in VectorDBBench), float16, bfloat16 or int8 (VectorDBBench's vector_dtype
@@ -68,7 +87,38 @@ DEFAULT_DTYPE = "bfloat16"
 VECTOR_DTYPES = {"float32": ("F32", 4), "float16": ("F16", 2), "bfloat16": ("Bf16", 2), "int8": ("Int8", 1)}
 M = 16
 EF_CONSTRUCTION = 128
-EF_SEARCH = 128                               # --ef-search
+DEFAULT_EF_SEARCH = 128                       # --ef-search (HNSW indexes)
+EF_SEARCH = DEFAULT_EF_SEARCH
+# --- index (--index); HNSW stays the default, so earlier runs keep their collection names and labels ---
+# --index value -> (VectorDBBench subcommand, Milvus index type)
+INDEX_TYPES = {
+    "hnsw": ("milvushnsw", "HNSW"),
+    "hnsw_sq": ("milvushnswsq", "HNSW_SQ"),
+    "hnsw_pq": ("milvushnswpq", "HNSW_PQ"),
+    "hnsw_prq": ("milvushnswprq", "HNSW_PRQ"),
+    "ivf_flat": ("milvusivfflat", "IVF_FLAT"),
+    "ivf_sq8": ("milvusivfsq8", "IVF_SQ8"),
+    "ivf_rabitq": ("milvusivfrabitq", "IVF_RABITQ"),
+    "diskann": ("milvusdiskann", "DISKANN"),
+}
+DEFAULT_INDEX = "hnsw"
+HNSW_INDEXES = ("hnsw", "hnsw_sq", "hnsw_pq", "hnsw_prq")
+IVF_INDEXES = ("ivf_flat", "ivf_sq8", "ivf_rabitq")
+REFINE_INDEXES = ("hnsw_sq", "hnsw_pq", "hnsw_prq", "ivf_rabitq")     # indexes that can keep refine data
+SQ_TYPES = ("SQ4U", "SQ6", "SQ8", "BF16", "FP16", "FP32")
+REFINE_TYPES = ("none", "SQ6", "SQ8", "BF16", "FP16", "FP32")
+DEFAULT_SQ_TYPE = "SQ8"                       # --sq-type (HNSW_SQ)
+DEFAULT_PQ_M = 96                             # --pq-m (HNSW_PQ): sub-vectors, must divide 768 (8 dims each)
+DEFAULT_PQ_NBITS = 8                          # --pq-nbits (HNSW_PQ / HNSW_PRQ)
+DEFAULT_PRQ_NRQ = 2                           # --prq-nrq (HNSW_PRQ)
+DEFAULT_IVF_LISTS = 1024                      # --ivf-lists (nlist)
+DEFAULT_IVF_PROBES = 64                       # --ivf-probes (nprobe)
+DEFAULT_RBQ_BITS_QUERY = 0                    # --rbq-bits-query (IVF_RABITQ): 0 = query not quantized
+# --refine: refine data kept in the index and used to re-rank refine_k x k candidates ("none" = no refine)
+DEFAULT_REFINE = {"hnsw_sq": "none", "hnsw_pq": "SQ8", "hnsw_prq": "SQ8", "ivf_rabitq": "SQ8"}
+DEFAULT_REFINE_K = 2.0                        # --refine-k (like Qdrant's oversampling 2.0)
+DEFAULT_SEARCH_LIST = 128                     # --search-list (DISKANN), must be >= k; same as HNSW ef
+DISK_SAMPLE_INTERVAL_LOAD = 30                # seconds between disk-usage samples during a load (peak disk)
 SEARCHES_PER_ROUND = 5
 NUM_PER_BATCH = 1000
 CONCURRENCY = 16
@@ -97,6 +147,17 @@ INT8_MAX_ABS = None
 K = DEFAULT_K
 TASK_LABEL = None
 DB_LABEL = None
+INDEX = DEFAULT_INDEX
+SQ_TYPE = DEFAULT_SQ_TYPE
+PQ_M = DEFAULT_PQ_M
+PQ_NBITS = DEFAULT_PQ_NBITS
+PRQ_NRQ = DEFAULT_PRQ_NRQ
+IVF_LISTS = DEFAULT_IVF_LISTS
+IVF_PROBES = DEFAULT_IVF_PROBES
+RBQ_BITS_QUERY = DEFAULT_RBQ_BITS_QUERY
+REFINE = "none"
+REFINE_K = DEFAULT_REFINE_K
+SEARCH_LIST = DEFAULT_SEARCH_LIST
 
 # --- Server ---
 SERVER_SSH = "radxa@172.16.23.51"
@@ -106,13 +167,15 @@ MAIN_CONTAINER = "milvus-standalone"
 MAIN_PROCESS = "milvus"                       # process name of the Milvus server
 MILVUS_CONTAINERS = ["milvus-standalone", "milvus-etcd", "milvus-minio"]
 MILVUS_VOLUMES_DIR = "/home/radxa/milvus/volumes"   # host folder with the milvus / etcd / minio data
-DISK_FACTOR = 2.5                             # rough disk estimate = raw vector bytes x this
+DISK_FACTOR = 9.0                             # rough PEAK disk = raw vector bytes x this (1M bf16 HNSW: 13 GiB
+                                              # right after the load for 1.43 GiB of raw vectors; ~3x once settled)
 
 # --- Restart between rounds (--reboots) ---
 REBOOT_TIMEOUT = 900
 POST_REBOOT_SETTLE = 60
 MILVUS_READY_TIMEOUT = 1800
 COLLECTION_LOAD_TIMEOUT = 7200                # loading a big collection into memory can take a while
+MILVUS_UNREACHABLE_TIMEOUT = 600              # give up waiting when Milvus cannot be reached for this long (crashed)
 POST_REBOOT_COMMANDS = []
 
 # --- RAM settle after load ---
@@ -431,9 +494,22 @@ def index_progress():
     return _with_client(read)
 
 
+def milvus_container_state():
+    """Status, exit code and OOM flag of the Milvus containers, plus any out-of-memory kills in the kernel log."""
+    try:
+        return run_on_server(
+            "docker ps -a --filter name=milvus --format '{{.Names}}: {{.Status}}'\n"
+            f"docker inspect -f '{{{{.Name}}}} status={{{{.State.Status}}}} exit={{{{.State.ExitCode}}}} "
+            f"oom_killed={{{{.State.OOMKilled}}}} restarts={{{{.RestartCount}}}}' {MAIN_CONTAINER} 2>&1\n"
+            "(sudo -n dmesg -T 2>/dev/null || dmesg -T 2>/dev/null) | grep -i -E 'out of memory|killed process' "
+            "| tail -5 || true\n", timeout=60)
+    except Exception as e:  # noqa: BLE001
+        return f"(could not read the container state: {e})"
+
+
 def ensure_loaded():
     """Loads the collection into Milvus's memory if it is not loaded yet; returns the seconds it took (0 if
-    it already was)."""
+    it already was). Stops after MILVUS_UNREACHABLE_TIMEOUT seconds without any answer from Milvus (crashed)."""
     state = load_state()
     if state == "Loaded":
         log(f"   {COLLECTION_NAME} is loaded in Milvus")
@@ -441,8 +517,22 @@ def ensure_loaded():
     log(f"   {COLLECTION_NAME} load state {state}: loading it into memory (no search)")
     start = time.time()
     _with_client(lambda c: c.load_collection(collection_name=COLLECTION_NAME, timeout=COLLECTION_LOAD_TIMEOUT))
-    while load_state() != "Loaded":
-        if time.time() - start > COLLECTION_LOAD_TIMEOUT:
+    unreachable_since = None
+    while True:
+        state = load_state()
+        if state == "Loaded":
+            break
+        now = time.time()
+        if state is None:
+            unreachable_since = unreachable_since or now
+            if now - unreachable_since > MILVUS_UNREACHABLE_TIMEOUT:
+                log("   Milvus containers and kernel out-of-memory messages:")
+                log_block(milvus_container_state())
+                fatal(f"Milvus has not answered for {MILVUS_UNREACHABLE_TIMEOUT}s while loading {COLLECTION_NAME}: "
+                      "it probably crashed (exit 137 / oom_killed=true / 'Killed process' above = out of memory)")
+        else:
+            unreachable_since = None
+        if now - start > COLLECTION_LOAD_TIMEOUT:
             fatal(f"{COLLECTION_NAME} was not loaded within {COLLECTION_LOAD_TIMEOUT}s")
         time.sleep(10)
     seconds = round(time.time() - start)
@@ -472,6 +562,128 @@ def data_dir_size():
     except Exception as e:  # noqa: BLE001
         log(f"   [WARN] could not read the size of the Milvus data folder (set MILVUS_VOLUMES_DIR): {e}")
         return None, None, None
+
+
+def disk_used_bytes():
+    """Bytes used on the filesystem that holds Milvus's data (df), or None. Cheap enough to sample often."""
+    try:
+        return int(run_on_server(f"df -B1 --output=used {MILVUS_VOLUMES_DIR} | tail -1\n", timeout=20).split()[-1])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# ============================================================
+# INDEX (--index): description, name tags, VectorDBBench arguments
+# ============================================================
+def merge_target_mb():
+    """MILVUS_FORCE_MERGE_TARGET_MB as passed to VectorDBBench (caps the merged segment size), or None = unlimited."""
+    value = os.environ.get("MILVUS_FORCE_MERGE_TARGET_MB", "").strip()
+    return int(value) if value.isdigit() else None
+
+
+def index_desc():
+    """Human-readable index settings, e.g. 'IVF_RABITQ nlist=1024 nprobe=64 rbq_bits_query=0 refine SQ8 x2'."""
+    return _index_desc() + (f" | segments capped at {merge_target_mb()} MB" if merge_target_mb() else "")
+
+
+def _index_desc():
+    name = INDEX_TYPES[INDEX][1]
+    if INDEX in HNSW_INDEXES:
+        text = f"{name} M={M} ef_construction={EF_CONSTRUCTION} ef={EF_SEARCH}"
+    elif INDEX in IVF_INDEXES:
+        text = f"{name} nlist={IVF_LISTS} nprobe={IVF_PROBES}"
+    else:
+        text = f"{name} search_list={SEARCH_LIST}"
+    if INDEX == "hnsw_sq":
+        text += f" sq_type={SQ_TYPE}"
+    if INDEX in ("hnsw_pq", "hnsw_prq"):
+        text += f" pq_m={PQ_M if INDEX == 'hnsw_pq' else '32 (fixed by VectorDBBench)'} nbits={PQ_NBITS}"
+    if INDEX == "hnsw_prq":
+        text += f" nrq={PRQ_NRQ}"
+    if INDEX == "ivf_rabitq":
+        text += f" rbq_bits_query={RBQ_BITS_QUERY}"
+    if INDEX in REFINE_INDEXES:
+        text += " no refine" if REFINE == "none" else f" refine {REFINE} x{REFINE_K:g}"
+    return text
+
+
+def index_tags():
+    """(collection-name tag, label tag) of the index build settings; both empty for plain HNSW, so earlier HNSW
+    runs keep their names. Search-time settings (ef, nprobe, search_list, refine_k) only go into the label."""
+    if INDEX == "hnsw":
+        build = []
+    elif INDEX == "hnsw_sq":
+        build = ["hnsw_sq", SQ_TYPE.lower()]
+    elif INDEX == "hnsw_pq":
+        build = ["hnsw_pq", f"m{PQ_M}", f"b{PQ_NBITS}"]
+    elif INDEX == "hnsw_prq":
+        build = ["hnsw_prq", f"b{PQ_NBITS}", f"rq{PRQ_NRQ}"]
+    elif INDEX in IVF_INDEXES:
+        build = [INDEX, f"l{IVF_LISTS}"]
+    else:
+        build = [INDEX]
+    if INDEX in REFINE_INDEXES and REFINE != "none":
+        build.append(f"ref{REFINE.lower()}")
+    search = []
+    if INDEX in HNSW_INDEXES and INDEX != "hnsw" and EF_SEARCH != DEFAULT_EF_SEARCH:
+        search.append(f"ef{EF_SEARCH}")
+    if INDEX in IVF_INDEXES and IVF_PROBES != DEFAULT_IVF_PROBES:
+        search.append(f"p{IVF_PROBES}")
+    if INDEX == "ivf_rabitq" and RBQ_BITS_QUERY != DEFAULT_RBQ_BITS_QUERY:
+        search.append(f"q{RBQ_BITS_QUERY}")
+    if INDEX == "diskann" and SEARCH_LIST != DEFAULT_SEARCH_LIST:
+        search.append(f"sl{SEARCH_LIST}")
+    if INDEX in REFINE_INDEXES and REFINE != "none" and REFINE_K != DEFAULT_REFINE_K:
+        search.append(f"rk{REFINE_K:g}".replace(".", "p"))
+    collection_tag = "".join(part[:1].upper() + part[1:] for p in build for part in p.split("_"))
+    return collection_tag, "_".join(build + search)
+
+
+def index_command_args():
+    """VectorDBBench subcommand + index arguments for the current --index."""
+    args = [INDEX_TYPES[INDEX][0]]
+    if INDEX in HNSW_INDEXES:
+        args += ["--m", str(M), "--ef-construction", str(EF_CONSTRUCTION), "--ef-search", str(EF_SEARCH)]
+    if INDEX == "hnsw_sq":
+        args += ["--sq-type", SQ_TYPE]
+        if SQ_TYPE == "SQ4U":
+            # SQ4U shares one value range over all dimensions: with COSINE Milvus would quantize the raw vectors, so
+            # VectorDBBench normalises them and searches with IP instead (same ranking)
+            args.append("--cosine-via-ip")
+    if INDEX in ("hnsw_pq", "hnsw_prq"):
+        args += ["--nbits", str(PQ_NBITS), "--pq-m", str(PQ_M)]
+    if INDEX == "hnsw_prq":
+        args += ["--nrq", str(PRQ_NRQ)]
+    if INDEX in IVF_INDEXES:
+        args += ["--lists", str(IVF_LISTS), "--probes", str(IVF_PROBES)]
+    if INDEX == "ivf_rabitq":
+        args += ["--rbq-bits-query", str(RBQ_BITS_QUERY)]
+    if INDEX in REFINE_INDEXES:
+        # VectorDBBench requires all three; with refine off the type is not used (FP32 = always a valid value)
+        args += ["--refine", "false" if REFINE == "none" else "true",
+                 "--refine-type", "FP32" if REFINE == "none" else REFINE, "--refine-k", f"{REFINE_K:g}"]
+    if INDEX == "diskann":
+        args += ["--search-list", str(SEARCH_LIST)]
+    return args
+
+
+def check_diskann_setup():
+    """DISKANN needs the query node to load disk indexes (queryNode.enableDisk): print what Milvus is configured with."""
+    try:
+        out = run_on_server(
+            f"docker exec {MAIN_CONTAINER} sh -c 'grep -H -n -E \"enableDisk|diskCapacityLimit\" "
+            "/milvus/configs/milvus.yaml /milvus/configs/user.yaml 2>/dev/null' || true\n", timeout=30)
+    except Exception as e:  # noqa: BLE001
+        log(f"   [WARN] could not read Milvus's config for DISKANN: {e}")
+        return
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if not lines:
+        log("   [WARN] queryNode.enableDisk not found in /milvus/configs/{milvus,user}.yaml; check it yourself")
+    for line in lines:
+        log(f"   {line}")
+    if any("enableDisk" in line and "false" in line.lower() for line in lines):
+        log("   [WARN] enableDisk is false somewhere above: DISKANN collections may fail to load. The value in "
+            "user.yaml wins over milvus.yaml")
 
 
 # ============================================================
@@ -767,11 +979,14 @@ def summary_header_rows(s):
         ("Load Duration:", s["load_duration"], "s" if s["load_duration"] is not None else
          "not loaded in this run (--search-only)"),
         ("Vector dtype:", VECTOR_DTYPE, dtype_note),
-        ("Index:", f"HNSW M={M}, ef_construction={EF_CONSTRUCTION}", None),
+        ("Index:", index_desc(), None),
         ("Collection load into memory (s):", s["load_into_memory_s"],
          "only when the script had to load it (search-only / after reboot)"),
         ("Data Dir Size:", s["dir_h"], f"{s['dir_gib']} GiB, du -sh {s['dir_path']} (all Milvus data)"
          if s["dir_h"] else None),
+        ("Disk used before load (GiB):", s.get("disk_before_gib"), "df used on the data filesystem"),
+        ("Disk peak increase during load (GiB):", s.get("disk_peak_increase_gib"),
+         f"highest df used during the load (sampled every {DISK_SAMPLE_INTERVAL_LOAD}s) minus before the load"),
         ("Collection RAM (GiB):", None, "n/a: Milvus has no simple per-collection memory API"),
         ("Process RES (GiB):", ram_value(ram, "node", "res"), "milvus process (milvus-standalone)"),
         ("Process private (GiB):", ram_value(ram, "node", "private"), "RES - SHR"),
@@ -882,13 +1097,9 @@ def results_dir():
 
 
 def build_command(load, label):
-    cmd = [
-        "vectordbbench", "milvushnsw",
+    cmd = ["vectordbbench"] + index_command_args() + [
         "--uri", MILVUS_URI,
         "--collection-name", COLLECTION_NAME,
-        "--m", str(M),
-        "--ef-construction", str(EF_CONSTRUCTION),
-        "--ef-search", str(EF_SEARCH),
         "--vector-dtype", VECTOR_DTYPE,
     ]
     if INT8_MAX_ABS is not None:
@@ -927,7 +1138,9 @@ def _pump(stream):
     stream.close()
 
 
-def run_stage(name, load, temp_interval, label):
+def run_stage(name, load, temp_interval, label, disk_samples=None):
+    """Runs one VectorDBBench stage. With a disk_samples list, the disk usage (df used bytes) is sampled every
+    DISK_SAMPLE_INTERVAL_LOAD seconds into it, to find the peak during a load."""
     rdir = results_dir()
     pattern = os.path.join(rdir, "**", "*.json")
     before = set(glob.glob(pattern, recursive=True))
@@ -939,13 +1152,21 @@ def run_stage(name, load, temp_interval, label):
     pump = threading.Thread(target=_pump, args=(proc.stdout,), daemon=True)
     pump.start()
     next_sample = time.time() + temp_interval if temp_interval else None
+    next_disk = time.time() + DISK_SAMPLE_INTERVAL_LOAD if disk_samples is not None else None
     while proc.poll() is None:
         time.sleep(1)
+        if next_disk is not None and time.time() >= next_disk:
+            used = disk_used_bytes()
+            if used is not None:
+                disk_samples.append(used)
+            next_disk = time.time() + DISK_SAMPLE_INTERVAL_LOAD
         if next_sample is not None and time.time() >= next_sample:
             t = try_measure(measure_temp, "temperature")
             if t is not None:
                 samples.append(t)
                 log(f"   [{name}] {describe_temp(t)}")
+            if disk_samples:
+                log(f"   [{name}] disk used now {gib(disk_samples[-1])} GiB, peak so far {gib(max(disk_samples))} GiB")
             next_sample = time.time() + temp_interval
     pump.join(timeout=30)
     if proc.returncode != 0:
@@ -1012,7 +1233,29 @@ def parse_args(argv):
                    help="vector type stored in Milvus (default %(default)s)")
     p.add_argument("--int8-max-abs", type=float, help="with --vector-dtype int8: VectorDBBench's int8_max_abs")
     p.add_argument("--k", type=int, default=DEFAULT_K, help="top-k (default %(default)s)")
-    p.add_argument("--ef-search", type=int, default=EF_SEARCH, help="HNSW ef at search time (default %(default)s)")
+    p.add_argument("--ef-search", type=int, default=DEFAULT_EF_SEARCH, help="HNSW ef at search time (default %(default)s)")
+    g = p.add_argument_group("index (see the top of this file)")
+    g.add_argument("--index", default=DEFAULT_INDEX, type=str.lower, choices=list(INDEX_TYPES),
+                   help="Milvus index (default %(default)s)")
+    g.add_argument("--sq-type", default=DEFAULT_SQ_TYPE, type=str.upper, choices=SQ_TYPES,
+                   help="hnsw_sq: scalar quantizer (default %(default)s)")
+    g.add_argument("--pq-m", type=int, default=DEFAULT_PQ_M,
+                   help="hnsw_pq: PQ sub-vectors, must divide the dimension (default %(default)s)")
+    g.add_argument("--pq-nbits", type=int, default=DEFAULT_PQ_NBITS, help="hnsw_pq / hnsw_prq: bits per code "
+                   "(default %(default)s)")
+    g.add_argument("--prq-nrq", type=int, default=DEFAULT_PRQ_NRQ, help="hnsw_prq: residual quantizers "
+                   "(default %(default)s)")
+    g.add_argument("--ivf-lists", type=int, default=DEFAULT_IVF_LISTS, help="IVF indexes: nlist (default %(default)s)")
+    g.add_argument("--ivf-probes", type=int, default=DEFAULT_IVF_PROBES, help="IVF indexes: nprobe (default %(default)s)")
+    g.add_argument("--rbq-bits-query", type=int, default=DEFAULT_RBQ_BITS_QUERY,
+                   help="ivf_rabitq: query quantization bits, 0-8, 0 = off (default %(default)s)")
+    g.add_argument("--refine", type=lambda v: "none" if v.lower() == "none" else v.upper(), choices=REFINE_TYPES,
+                   help="hnsw_sq / hnsw_pq / hnsw_prq / ivf_rabitq: refine data type, or none "
+                        f"(default per index: {', '.join(f'{k} {v}' for k, v in DEFAULT_REFINE.items())})")
+    g.add_argument("--refine-k", type=float, default=DEFAULT_REFINE_K,
+                   help="with refine: re-rank refine_k x k candidates (default %(default)s)")
+    g.add_argument("--search-list", type=int, default=DEFAULT_SEARCH_LIST,
+                   help="diskann: search list size, >= k (default %(default)s)")
     p.add_argument("--search-only", action="store_true", help="collection already loaded: only search")
     p.add_argument("--searches", type=int, default=SEARCHES_PER_ROUND, help="searches per round (default 5)")
     p.add_argument("--reboots", type=int, default=0,
@@ -1032,6 +1275,21 @@ def parse_args(argv):
 def apply_settings(args):
     global CASE_TYPE, DATASET_DIM, DATASET_DIR, DATASET_NAME, DATASET_SIZE, CUSTOM_CASE_NAME
     global COLLECTION_NAME, VECTOR_DTYPE, INT8_MAX_ABS, K, EF_SEARCH, TASK_LABEL, DB_LABEL
+    global INDEX, SQ_TYPE, PQ_M, PQ_NBITS, PRQ_NRQ, IVF_LISTS, IVF_PROBES, RBQ_BITS_QUERY, REFINE, REFINE_K, SEARCH_LIST
+    INDEX, SQ_TYPE, PQ_M, PQ_NBITS, PRQ_NRQ = args.index, args.sq_type, args.pq_m, args.pq_nbits, args.prq_nrq
+    IVF_LISTS, IVF_PROBES, RBQ_BITS_QUERY = args.ivf_lists, args.ivf_probes, args.rbq_bits_query
+    REFINE_K, SEARCH_LIST = args.refine_k, args.search_list
+    if args.refine is not None and INDEX not in REFINE_INDEXES:
+        sys.exit(f"--refine only applies to {', '.join(REFINE_INDEXES)}")
+    REFINE = args.refine if args.refine is not None else DEFAULT_REFINE.get(INDEX, "none")
+    if INDEX in IVF_INDEXES and not 1 <= IVF_PROBES <= IVF_LISTS:
+        sys.exit("--ivf-probes must be between 1 and --ivf-lists")
+    if INDEX == "ivf_rabitq" and not 0 <= RBQ_BITS_QUERY <= 8:
+        sys.exit("--rbq-bits-query must be 0-8")
+    if INDEX == "hnsw_pq" and CUSTOM_DIM % PQ_M:
+        sys.exit(f"--pq-m must divide the dimension {CUSTOM_DIM}")
+    if INDEX in REFINE_INDEXES and REFINE != "none" and REFINE_K < 1:
+        sys.exit("--refine-k must be at least 1")
     m = re.fullmatch(r"(\d+)\s*([KkMm])", args.size.strip())
     if not m:
         sys.exit(f"--size must look like 500K, 1M or 4M (got {args.size!r})")
@@ -1052,22 +1310,31 @@ def apply_settings(args):
         CASE_TYPE, DATASET_DIM, DATASET_DIR = None, CUSTOM_DIM, None
         DATASET_NAME = args.dataset or f"custom_768d_{tag.lower()}"
     CUSTOM_CASE_NAME = f"Custom {DATASET_DIM}D {tag}"
-    COLLECTION_NAME = args.collection or f"VectorDBBench{DATASET_DIM}D{tag}{VECTOR_DTYPES[VECTOR_DTYPE][0]}"
+    if INDEX == "diskann" and SEARCH_LIST < K:
+        sys.exit(f"--search-list ({SEARCH_LIST}) must be at least --k ({K})")
+    collection_tag, label_tag = index_tags()
+    COLLECTION_NAME = args.collection or (f"VectorDBBench{DATASET_DIM}D{tag}{VECTOR_DTYPES[VECTOR_DTYPE][0]}"
+                                          f"{collection_tag}")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", COLLECTION_NAME):
         sys.exit(f"invalid Milvus collection name {COLLECTION_NAME!r}: letters, digits and _, not starting with a digit")
     if args.label:
         TASK_LABEL = args.label
     else:
-        prefix = f"milvus_{tag}_{VECTOR_DTYPE}_k{K}" + ("_search-only" if args.search_only else "")
+        prefix = (f"milvus_{tag}_{VECTOR_DTYPE}" + (f"_{label_tag}" if label_tag else "")
+                  + (f"_seg{merge_target_mb()}" if merge_target_mb() else "") + f"_k{K}"
+                  + ("_search-only" if args.search_only else ""))
         TASK_LABEL = f"{prefix}_run{next_run_number(prefix)}"
 
 
 def run_checks(args):
     log(f"Checking Milvus setup for {COLLECTION_NAME} (dataset {DATASET_NAME}, {DATASET_SIZE:,} x {DATASET_DIM}D, "
-        f"vector dtype {VECTOR_DTYPE}, HNSW M={M} ef_construction={EF_CONSTRUCTION}, k={K}, ef={EF_SEARCH})")
+        f"vector dtype {VECTOR_DTYPE}, index {index_desc()}, k={K})")
     log("VectorDBBench search command: " + " ".join(build_command(load=False, label=TASK_LABEL)))
     log("Containers:")
     check_containers()
+    if INDEX == "diskann":
+        log("DISKANN setup (Milvus config):")
+        check_diskann_setup()
     log(f"Milvus health (http://{MILVUS_HOST}:{MILVUS_HEALTH_PORT}/healthz): {'OK' if milvus_ready() else 'NOT OK'}")
     try:
         import pymilvus
@@ -1100,7 +1367,7 @@ def run_checks(args):
     check_disk_space()
     log("Restart setup (needed for --reboots):")
     check_restart_setup(fail=False)
-    if EF_SEARCH < K:
+    if INDEX in HNSW_INDEXES and EF_SEARCH < K:
         log(f"[PROBLEM] ef {EF_SEARCH} < k {K}")
     try:
         import openpyxl  # noqa: F401
@@ -1131,13 +1398,15 @@ def main():
     started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     log("=" * 70)
     log(f"Run {TASK_LABEL}: Milvus {mode} | {COLLECTION_NAME} ({DATASET_SIZE:,} x {DATASET_DIM}D, dataset "
-        f"{DATASET_NAME}, case {CASE_TYPE or 'PerformanceCustomDataset'}) | vector dtype {VECTOR_DTYPE} | HNSW M={M} "
-        f"ef_construction={EF_CONSTRUCTION} | k={K} ef={EF_SEARCH} | {args.searches} searches x {rounds} round(s)"
+        f"{DATASET_NAME}, case {CASE_TYPE or 'PerformanceCustomDataset'}) | vector dtype {VECTOR_DTYPE} | "
+        f"{index_desc()} | k={K} | {args.searches} searches x {rounds} round(s)"
         f"{', server restart between rounds' if args.reboots else ''}")
     log(f"Server {MILVUS_URI} | CSV {OUTPUT_CSV} | log {log_path or '(terminal only)'}")
 
     log("Pre-flight checks")
     check_containers()
+    if INDEX == "diskann":
+        check_diskann_setup()
     if not milvus_ready():
         fatal(f"Milvus is not up at http://{MILVUS_HOST}:{MILVUS_HEALTH_PORT}/healthz; start it first "
               f"(cd {MILVUS_COMPOSE_DIR} && {MILVUS_COMPOSE_CMD} up -d)")
@@ -1152,7 +1421,8 @@ def main():
         check_disk_space()
 
     summary = {"load_duration": None, "load_into_memory_s": None, "dir_h": None, "dir_gib": None,
-               "dir_path": None, "ram": None, "ram_when": None, "xlsx_written": False}
+               "dir_path": None, "ram": None, "ram_when": None, "xlsx_written": False,
+               "disk_before_gib": None, "disk_peak_increase_gib": None}
     if args.search_only:
         summary["load_into_memory_s"] = ensure_loaded()
 
@@ -1165,8 +1435,23 @@ def main():
     base = {
         "started": started, "task_label": TASK_LABEL, "db": "milvus", "mode": mode, "collection": COLLECTION_NAME,
         "dataset": DATASET_NAME, "case_type": CASE_TYPE or "PerformanceCustomDataset", "size": DATASET_SIZE,
-        "dim": DATASET_DIM, "vector_dtype": VECTOR_DTYPE, "int8_max_abs": INT8_MAX_ABS, "index": "HNSW", "m": M,
-        "ef_construction": EF_CONSTRUCTION, "ef_search": EF_SEARCH, "k": K, "concurrency": CONCURRENCY,
+        "dim": DATASET_DIM, "vector_dtype": VECTOR_DTYPE, "int8_max_abs": INT8_MAX_ABS,
+        "index": INDEX_TYPES[INDEX][1], "index_settings": index_desc(),
+        "m": M if INDEX in HNSW_INDEXES else None,
+        "ef_construction": EF_CONSTRUCTION if INDEX in HNSW_INDEXES else None,
+        "ef_search": EF_SEARCH if INDEX in HNSW_INDEXES else None,
+        "sq_type": SQ_TYPE if INDEX == "hnsw_sq" else None,
+        "pq_m": PQ_M if INDEX == "hnsw_pq" else (32 if INDEX == "hnsw_prq" else None),
+        "pq_nbits": PQ_NBITS if INDEX in ("hnsw_pq", "hnsw_prq") else None,
+        "prq_nrq": PRQ_NRQ if INDEX == "hnsw_prq" else None,
+        "ivf_lists": IVF_LISTS if INDEX in IVF_INDEXES else None,
+        "ivf_probes": IVF_PROBES if INDEX in IVF_INDEXES else None,
+        "rbq_bits_query": RBQ_BITS_QUERY if INDEX == "ivf_rabitq" else None,
+        "refine": REFINE if INDEX in REFINE_INDEXES else None,
+        "refine_k": REFINE_K if INDEX in REFINE_INDEXES and REFINE != "none" else None,
+        "search_list": SEARCH_LIST if INDEX == "diskann" else None,
+        "force_merge_target_mb": merge_target_mb(),
+        "k": K, "concurrency": CONCURRENCY,
         "searches_per_round": args.searches, "reboots": args.reboots,
         "load_into_memory_s": summary["load_into_memory_s"],
         **ram_columns("before_load" if not args.search_only else "at_start", ram_start),
@@ -1178,9 +1463,8 @@ def main():
     results = []
 
     def save_summary():
-        title = (f"Milvus {COLLECTION_NAME} ({DATASET_SIZE:,} x {DATASET_DIM}D, {VECTOR_DTYPE}) | HNSW M={M}, "
-                 f"ef_construction={EF_CONSTRUCTION}, ef={EF_SEARCH}, k={K}, concurrency={CONCURRENCY} | {mode} | "
-                 f"{TASK_LABEL} | {started}")
+        title = (f"Milvus {COLLECTION_NAME} ({DATASET_SIZE:,} x {DATASET_DIM}D, {VECTOR_DTYPE}) | {index_desc()}, "
+                 f"k={K}, concurrency={CONCURRENCY} | {mode} | {TASK_LABEL} | {started}")
         try:
             summary["xlsx_written"] = write_summary_xlsx(xlsx_path, title, summary_header_rows(summary), results)
         except Exception as e:  # noqa: BLE001
@@ -1193,8 +1477,24 @@ def main():
         save_summary()
     else:
         log(f"[1] Loading {DATASET_SIZE:,} vectors into {COLLECTION_NAME} (insert, index, load; no search)")
-        load_metrics, load_samples = run_stage("load", True, TEMP_SAMPLE_INTERVAL_LOAD, f"{TASK_LABEL}_load")
+        disk_before = disk_used_bytes()
+        disk_samples = [] if disk_before is None else [disk_before]
+        load_metrics, load_samples = run_stage("load", True, TEMP_SAMPLE_INTERVAL_LOAD, f"{TASK_LABEL}_load",
+                                               disk_samples=disk_samples)
         log(f"   load_duration (insert + optimize) = {load_metrics.get('load_duration')} s")
+        if not load_metrics.get("load_duration"):
+            log("   Milvus containers and kernel out-of-memory messages:")
+            log_block(milvus_container_state())
+            fatal("VectorDBBench's load failed (no load duration; see its errors above). If Milvus crashed during "
+                  "the index build, the lines above show it (exit 137 / oom_killed=true = out of memory)")
+        after = disk_used_bytes()
+        if after is not None:
+            disk_samples.append(after)
+        if disk_before is not None:
+            summary["disk_before_gib"] = gib(disk_before)
+            summary["disk_peak_increase_gib"] = gib(max(disk_samples) - disk_before)
+            log(f"   disk used before load {gib(disk_before)} GiB, peak during load {gib(max(disk_samples))} GiB "
+                f"(+{summary['disk_peak_increase_gib']} GiB), right after load {gib(after)} GiB")
         temp_load_end = try_measure(measure_temp, "temperature")
         log("   temperature at end of load: " + describe_temp(temp_load_end))
         count, note = collection_rows()
@@ -1213,6 +1513,9 @@ def main():
         load_max_temp, load_min_big = summarize_temps(load_samples)
         base.update({
             "load_duration_s": load_metrics.get("load_duration"), "rows_after_load": count,
+            "disk_used_before_load_gib": summary["disk_before_gib"],
+            "disk_peak_increase_load_gib": summary["disk_peak_increase_gib"],
+            "data_dir_after_load_gib": summary["dir_gib"],
             **ram_columns("after_load", ram_after_load), "ram_settled": settled, "settle_wait_s": settle_seconds,
             "load_max_temp_c": load_max_temp, "load_min_bigcore_mhz": load_min_big,
             "temp_load_end_c": temp_value(temp_load_end), "temp_after_ram_settle_c": temp_value(temp_after_settle),
@@ -1296,7 +1599,7 @@ def main():
                 qps_by_round.setdefault(rnd, []).append(metrics["qps"])
 
     log("=" * 70)
-    log(f"Done: {TASK_LABEL} (Milvus {mode}, {COLLECTION_NAME}, vector dtype {VECTOR_DTYPE}, k={K})")
+    log(f"Done: {TASK_LABEL} (Milvus {mode}, {COLLECTION_NAME}, vector dtype {VECTOR_DTYPE}, {index_desc()}, k={K})")
     if summary["ram"]:
         log(f"RAM ({summary['ram_when']}): " + describe_ram(summary["ram"]))
     for rnd, qps in qps_by_round.items():
